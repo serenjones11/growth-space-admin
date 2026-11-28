@@ -595,7 +595,7 @@ function StatusTag({ unit, big = false }) {
   const strong = STATUS_STRONG[STRONG_KEY[s.key]] || STATUS_STRONG.current;
   return (
     <span
-      className="inline-flex items-center gap-1.5 rounded-full font-bold"
+      className="inline-flex items-center gap-1.5 rounded-full font-bold whitespace-nowrap flex-shrink-0"
       style={{
         background: strong.color, color: strong.ink,
         padding: big ? "5px 11px" : "3px 9px",
@@ -1188,7 +1188,7 @@ function UsageColumns({ labels, groups, height = 240 }) {
                     return rect;
                   })}
                   {totals[i] > 0 && <text x={cx} y={y(totals[i]) - 5} fontSize="11" fontWeight="700" fill="var(--ink)" textAnchor="middle">{totals[i]}</text>}
-                  {(i % labelEvery === 0 || i === n - 1) && <text x={cx} y={height - 7} fontSize="11" fill="var(--ink-soft)" textAnchor="middle">{m}</text>}
+                  {(i % labelEvery === 0 || (i === n - 1 && i % labelEvery >= Math.ceil(labelEvery * 0.7))) && <text x={cx} y={height - 7} fontSize="11" fill="var(--ink-soft)" textAnchor="middle">{m}</text>}
                   <rect x={PAD.l + cw * i} y={PAD.t} width={cw} height={plotH} fill="transparent" style={{ cursor: "pointer" }} onMouseEnter={() => setActive(i)} onClick={() => setActive(i)} />
                 </g>
               );
@@ -1930,7 +1930,17 @@ function TimelineView({ units, requests = [], onNavigate, onSelectUnit, compact 
   const [customLabelW, setCustomLabelW] = useState(() => {
     try { const v = Number(localStorage.getItem("gs-timeline-label-w")); return v > 0 ? v : null; } catch { return null; }
   });
-  const labelW = customLabelW || autoLabelW;
+  // On phones the name column is capped at about a third of the screen, so
+  // the bars keep most of the width; long names are shortened with "…" (the
+  // full name is the tooltip, and on the unit when tapped).
+  const [viewportW, setViewportW] = useState(() => (typeof window === "undefined" ? 1400 : window.innerWidth));
+  useEffect(() => {
+    const onResize = () => setViewportW(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const chosenLabelW = customLabelW || autoLabelW;
+  const labelW = viewportW < 640 ? Math.min(chosenLabelW, Math.max(72, Math.round(viewportW * 0.3))) : chosenLabelW;
   const startLabelResize = (e) => {
     e.preventDefault();
     const x0 = e.clientX, w0 = labelW;
@@ -2397,8 +2407,8 @@ function UnitCard({ unit, onClick }) {
       style={{ borderColor: "var(--border)", background: "var(--surface)" }}
     >
       <div className="flex items-start justify-between mb-2 gap-2">
-        <div className="gc-display text-lg font-extrabold leading-none">{unit.id}</div>
-        <div className="flex items-center gap-1.5">
+        <div className="gc-display text-lg font-extrabold leading-tight min-w-0 break-words">{unit.id}</div>
+        <div className="flex items-center gap-1.5 flex-shrink-0">
           {hasClash && (
             <span className="inline-flex items-center gap-1 rounded-full font-bold px-2 py-0.5 text-[10px]" style={{ background: "var(--overdue-soft)", color: "var(--overdue)" }} title="Overlapping requisitions on this cabinet">
               <AlertTriangle size={10} /> Clash
@@ -2592,17 +2602,17 @@ function InventoryPage({ units, onSelect, onAddNew, initialFilter, onFilterChang
       {/* segmented type tabs with live counts */}
       <div className="inline-flex items-center p-1 rounded-2xl mb-5" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
         {[
-          { key: "all", label: "All Units", count: units.length },
-          { key: "cabinet", label: "Growth Cabinets", count: cabinetCount },
-          { key: "reftech", label: "Reftech Rooms", count: reftechCount },
+          { key: "all", label: "All Units", short: "All", count: units.length },
+          { key: "cabinet", label: "Growth Cabinets", short: "Cabinets", count: cabinetCount },
+          { key: "reftech", label: "Reftech Rooms", short: "Reftech", count: reftechCount },
         ].map((t) => (
           <button
             key={t.key}
             onClick={() => setTypeFilter(t.key)}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-bold"
+            className="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-xl text-sm font-bold whitespace-nowrap"
             style={{ background: typeFilter === t.key ? "var(--sidebar-bg)" : "transparent", color: typeFilter === t.key ? "#fff" : "var(--ink-soft)" }}
           >
-            {t.label}
+            {t.short ? <><span className="sm:hidden">{t.short}</span><span className="hidden sm:inline">{t.label}</span></> : t.label}
             <span
               className="text-[11px] font-extrabold px-2 py-0.5 rounded-full"
               style={{ background: typeFilter === t.key ? "rgba(255,255,255,0.15)" : "var(--surface-soft)", color: typeFilter === t.key ? "#fff" : "var(--ink-faint)" }}
@@ -3136,15 +3146,15 @@ function TileBookingRow({ booking }) {
   return (
     <TileStripe color={st.color}>
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-[13px] font-extrabold truncate" style={{ color: "var(--ink)" }}>{booking.researcher}</span>
-          {booking.requisitionCode && <span className="gc-mono text-[10px] font-bold px-1 py-px rounded flex-shrink-0" style={{ background: "var(--surface)", color: "var(--ink-faint)" }}>{booking.requisitionCode}</span>}
-        </div>
-        <span className="text-[10.5px] font-bold rounded px-1.5 py-0.5 flex-shrink-0" style={{ background: st.color, color: st.ink }}>{st.label}</span>
+        <span className="text-[13px] font-extrabold truncate min-w-0" style={{ color: "var(--ink)" }} title={booking.researcher}>{booking.researcher}</span>
+        <span className="text-[10.5px] font-bold rounded px-1.5 py-0.5 flex-shrink-0 whitespace-nowrap" style={{ background: st.color, color: st.ink }}>{st.label}</span>
       </div>
       {species && <div className="text-[11.5px] italic truncate" style={{ color: "var(--ink)" }}>{species}</div>}
       <div className="text-[11px] truncate" style={{ color: "var(--ink-soft)" }}>{piDisplay(booking.labGroup)}</div>
-      <div className="text-[11.5px] font-bold mt-0.5" style={{ color: "var(--ink)" }}>{fmtGB(booking.startDate)} → {fmtGB(booking.endDate)}</div>
+      <div className="flex items-center justify-between gap-x-2 flex-wrap mt-0.5">
+        <span className="text-[11.5px] font-bold whitespace-nowrap" style={{ color: "var(--ink)" }}>{fmtGB(booking.startDate)} → {fmtGB(booking.endDate)}</span>
+        {booking.requisitionCode && <span className="gc-mono text-[10px] font-bold px-1 py-px rounded flex-shrink-0" style={{ background: "var(--surface)", color: "var(--ink-faint)" }}>{booking.requisitionCode}</span>}
+      </div>
     </TileStripe>
   );
 }
@@ -4433,16 +4443,16 @@ function RequisitionsPage({ requests, units, onDecide, onEdit, onComplete, onRev
       <div className="inline-flex items-center p-1 rounded-2xl mb-5" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
         {[
           { key: "all", label: "All", count: allCount },
-          { key: "cabinet", label: "Growth Cabinets", count: cabinetCount },
-          { key: "reftech", label: "Reftech Rooms", count: reftechCount },
+          { key: "cabinet", label: "Growth Cabinets", short: "Cabinets", count: cabinetCount },
+          { key: "reftech", label: "Reftech Rooms", short: "Reftech", count: reftechCount },
         ].map((t) => (
           <button
             key={t.key}
             onClick={() => setTypeFilter(t.key)}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-bold"
+            className="flex items-center gap-2 px-3 sm:px-4 py-2 rounded-xl text-sm font-bold whitespace-nowrap"
             style={{ background: typeFilter === t.key ? "var(--sidebar-bg)" : "transparent", color: typeFilter === t.key ? "#fff" : "var(--ink-soft)" }}
           >
-            {t.label}
+            {t.short ? <><span className="sm:hidden">{t.short}</span><span className="hidden sm:inline">{t.label}</span></> : t.label}
             <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-full" style={{ background: typeFilter === t.key ? "rgba(255,255,255,0.15)" : "var(--surface-soft)", color: typeFilter === t.key ? "#fff" : "var(--ink-faint)" }}>
               {t.count}
             </span>
