@@ -2,7 +2,8 @@
 // password, remove. Creating and deleting logins needs the service-role key,
 // which must never reach the browser - so the app calls this function with
 // the signed-in user's own JWT, and this checks who they are first:
-//   - any admin or owner may list users;
+//   - any admin or owner may list users, but only owners get the "last
+//     active" dates;
 //   - only owners may change anything.
 // Roles: 'owner' (everything, plus managing users) and 'admin' (shown as
 // "User" in the app: everything except managing users).
@@ -34,17 +35,31 @@ function checkRole(role: unknown): "admin" | "owner" {
   return role;
 }
 
-async function listUsers() {
+// "Last active" = the later of the last password sign-in and the last time
+// the app was opened (user_last_seen, stamped by the app). The sign-in date
+// alone lags: sessions refresh themselves, so people stay signed in for
+// weeks. Only owners see it; for anyone else it's left out of the reply.
+async function listUsers(withActivity: boolean) {
   const { data: profiles, error } = await admin
     .from("profiles").select("id, full_name, role, created_at").in("role", STAFF_ROLES).order("full_name");
   if (error) throw error;
+  const seen = new Map<string, string>();
+  if (withActivity) {
+    const { data: rows, error: seenError } = await admin.from("user_last_seen").select("user_id, last_seen_at");
+    if (seenError) throw seenError;
+    for (const r of rows ?? []) seen.set(r.user_id, r.last_seen_at);
+  }
   const users = [];
   for (const p of profiles ?? []) {
     const { data } = await admin.auth.admin.getUserById(p.id);
-    users.push({
-      id: p.id, fullName: p.full_name || "", role: p.role, createdAt: p.created_at,
-      email: data?.user?.email || "", lastSignInAt: data?.user?.last_sign_in_at || null,
-    });
+    const user: Record<string, unknown> = {
+      id: p.id, fullName: p.full_name || "", role: p.role, createdAt: p.created_at, email: data?.user?.email || "",
+    };
+    if (withActivity) {
+      const times = [data?.user?.last_sign_in_at, seen.get(p.id)].filter(Boolean) as string[];
+      user.lastActiveAt = times.length ? times.reduce((a, b) => (Date.parse(a) >= Date.parse(b) ? a : b)) : null;
+    }
+    users.push(user);
   }
   return users;
 }
@@ -73,7 +88,7 @@ Deno.serve(async (req) => {
     const body = await req.json().catch(() => ({}));
     const action = body.action;
 
-    if (action === "list") return reply({ users: await listUsers() });
+    if (action === "list") return reply({ users: await listUsers(callerRole === "owner") });
 
     if (callerRole !== "owner") return reply({ error: "Only owners can add, change or remove users." }, 403);
 
@@ -99,7 +114,7 @@ Deno.serve(async (req) => {
         await admin.auth.admin.deleteUser(created.user.id); // don't leave a half-made account
         throw profileError;
       }
-      return reply({ users: await listUsers() });
+      return reply({ users: await listUsers(true) });
     }
 
     const userId = String(body.userId || "");
@@ -111,14 +126,14 @@ Deno.serve(async (req) => {
       if (userId === callerId) throw new UserError("You can't change your own role - ask another owner.");
       const { error } = await admin.from("profiles").update({ role }).eq("id", userId);
       if (error) throw error;
-      return reply({ users: await listUsers() });
+      return reply({ users: await listUsers(true) });
     }
 
     if (action === "resetPassword") {
       const password = checkPassword(body.password);
       const { error } = await admin.auth.admin.updateUserById(userId, { password });
       if (error) throw error;
-      return reply({ users: await listUsers() });
+      return reply({ users: await listUsers(true) });
     }
 
     if (action === "remove") {
@@ -135,7 +150,7 @@ Deno.serve(async (req) => {
       }
       const { error } = await admin.auth.admin.deleteUser(userId);
       if (error) throw error;
-      return reply({ users: await listUsers() });
+      return reply({ users: await listUsers(true) });
     }
 
     return reply({ error: "Unknown action." }, 400);
