@@ -5669,7 +5669,9 @@ function UsersSection({ currentUserId, isOwner }) {
                       {u.fullName || u.email}{isMe && <span className="text-xs font-normal" style={{ color: "var(--ink-faint)" }}>(you)</span>}
                     </div>
                     <div className="text-xs truncate" style={{ color: "var(--ink-faint)" }}>
-                      {u.email} · {u.lastSignInAt ? `last signed in ${fmtGB(localISODate(new Date(u.lastSignInAt)))}` : "never signed in"}
+                      {u.email}
+                      {/* the function only sends this to owners */}
+                      {isOwner && ` · ${u.lastActiveAt ? `last active ${fmtGB(localISODate(new Date(u.lastActiveAt)))}` : "never signed in"}`}
                     </div>
                   </div>
                   {isOwner && !isMe ? (
@@ -5915,6 +5917,21 @@ export default function GrowthCabinetApp() {
   const [appData, setAppData] = useState(null);
   const [loadError, setLoadError] = useState(null);
 
+  // "Last active" on the Settings user list (owners only): note each visit,
+  // at most every 10 minutes, on opening the app or coming back to the tab.
+  const userId = session?.user?.id;
+  useEffect(() => {
+    if (!userId || !isAdmin) return;
+    let lastTouch = 0;
+    const touch = () => {
+      if (document.visibilityState !== "visible" || Date.now() - lastTouch < 10 * 60 * 1000) return;
+      lastTouch = Date.now();
+      api.touchLastSeen().catch((err) => console.error(err));
+    };
+    touch();
+    document.addEventListener("visibilitychange", touch);
+    return () => document.removeEventListener("visibilitychange", touch);
+  }, [userId, isAdmin]);
   const [lastBackup, setLastBackup] = useState(null);
   const refreshLastBackup = () => api.fetchLastBackup().then(setLastBackup).catch((err) => console.error(err));
   // Two reloads can overlap (e.g. quick successive saves); only the most

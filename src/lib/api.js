@@ -1060,6 +1060,13 @@ export async function fetchBackupData() {
   };
 }
 
+/* Notes that the signed-in person has the app open, for the "last active"
+   dates owners see on the Settings page. Only ever stamps the caller's own row. */
+export async function touchLastSeen() {
+  const { error } = await supabase.rpc("touch_last_seen");
+  if (error) throw error;
+}
+
 /* The shared "Last full backup" date - the newest backup_log row. */
 export async function fetchLastBackup() {
   const { data, error } = await supabase.from("backup_log").select("created_at, created_by").order("created_at", { ascending: false }).limit(1);
