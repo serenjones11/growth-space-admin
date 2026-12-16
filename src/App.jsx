@@ -787,12 +787,15 @@ function RoomChip({ unit, size = "md" }) {
 /* ---------------------------------------------------------------------- */
 /* Sidebar                                                                */
 /* ---------------------------------------------------------------------- */
+/* The Map page is hidden on the live site for now (still on the test
+   site). Set to true to show it: sidebar, #map address and swipe order. */
+const MAP_PAGE_ON = false;
 const NAV = [
   { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { key: "inventory", label: "Inventory", icon: Boxes },
   { key: "map", label: "Map", icon: MapIcon },
   { key: "requisitions", label: "Requisitions", icon: ClipboardList },
-];
+].filter((n) => MAP_PAGE_ON || n.key !== "map");
 
 // Fixed/off-canvas below `lg` (toggled by GrowthCabinetApp's mobile top bar +
 // backdrop), back to a normal in-flow sticky column at `lg` and up - the
@@ -6260,7 +6263,7 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
    /t/completed (Requisitions tab), /r/<id> (expanded requisition card),
    /u/<unit id> (open unit), /p/<id> (requisition pop-up). Hashes with "="
    belong to Supabase auth links (e.g. password reset) and mean "no view". */
-const APP_PAGES = ["dashboard", "inventory", "map", "requisitions", "settings", "request"];
+const APP_PAGES = ["dashboard", "inventory", "map", "requisitions", "settings", "request"].filter((p) => MAP_PAGE_ON || p !== "map");
 function parseAppHash() {
   const raw = window.location.hash.slice(1);
   const out = { page: "dashboard", tab: null, expandId: null, unitId: null, previewId: null };
@@ -6451,7 +6454,7 @@ export default function GrowthCabinetApp() {
   // main pages, in sidebar order.
   const mainRef = useRef(null);
   useSwipe(mainRef, (dir) => {
-    const order = ["dashboard", "inventory", "map", "requisitions"];
+    const order = NAV.map((n) => n.key);
     const i = order.indexOf(page), j = i + (dir === "left" ? 1 : -1);
     if (i === -1 || j < 0 || j >= order.length) return;
     setPage(order[j]);
@@ -6865,7 +6868,7 @@ export default function GrowthCabinetApp() {
           {page === "inventory" && (
             <InventoryPage key={inventoryKey} units={units} onSelect={setSelected} onAddNew={() => setEditingUnit(null)} initialFilter={inventoryFilter} onFilterChange={setInventoryFilter} onUpdatePhoto={handleUpdatePhoto} />
           )}
-          {page === "map" && (
+          {MAP_PAGE_ON && page === "map" && (
             <MapPage units={units} rooms={rooms} onSelectUnit={setSelected} onAction={handleMapAction} />
           )}
           {page === "requisitions" && (
