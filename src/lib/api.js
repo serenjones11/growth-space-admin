@@ -528,7 +528,7 @@ export async function fetchAdminData() {
     createdAt: row.created_at,
   }));
 
-  const rooms = roomsRes.data.map((r) => ({ id: r.id, floor: r.floor, type: r.type, name: r.name }));
+  const rooms = roomsRes.data.map((r) => ({ id: r.id, floor: r.floor, type: r.type, name: r.name, mapArea: r.map_area || null }));
   const manufacturers = manufacturersRes.data.map((m) => ({ id: m.id, name: m.name }));
 
   return { units: unitsWithFiles, requests, categories, categoryColors, categoryIdByName, labUsageHistory, labGroups, activityLog, rooms, manufacturers, lightCycles, floors };
@@ -781,8 +781,23 @@ export async function removeMaintenanceCategory(name) {
   if (error) throw error;
 }
 
-export async function addRoom(floor, type, name) {
-  const { error } = await supabase.from("rooms").insert({ floor, type, name });
+export async function addRoom(floor, type, name, mapArea = null) {
+  const { data, error } = await supabase.from("rooms").insert({ floor, type, name, map_area: mapArea }).select("id").single();
+  if (error) throw error;
+  return data.id;
+}
+
+/* Floor maps: links a room in the list to a room on its floor's plan
+   (src/lib/floorPlans.js), or unlinks it (null). */
+export async function setRoomMapArea(id, mapArea) {
+  const { error } = await supabase.from("rooms").update({ map_area: mapArea }).eq("id", id);
+  if (error) throw error;
+}
+
+/* Moves a unit to another floor/room (the Map page). The move_unit RPC also
+   logs it in Recent activity. */
+export async function moveUnit(unitId, floor, room) {
+  const { error } = await supabase.rpc("move_unit", { p_unit_id: unitId, p_floor: floor, p_room: room });
   if (error) throw error;
 }
 
@@ -816,9 +831,9 @@ export async function renameManufacturer(id, oldName, newName) {
    renaming changes only `label`. A floor with units on it can't be removed
    (foreign key), and its rooms go with it. */
 export async function listFloors() {
-  const { data, error } = await supabase.from("floors").select("code, label, sort_order").order("sort_order").order("label");
+  const { data, error } = await supabase.from("floors").select("*").order("sort_order").order("label");
   if (error) throw error;
-  return data.map((f) => ({ code: f.code, label: f.label, sortOrder: f.sort_order }));
+  return data.map((f) => ({ code: f.code, label: f.label, sortOrder: f.sort_order, mapPlan: f.map_plan || null }));
 }
 export async function addFloor(code, label, sortOrder) {
   const { error } = await supabase.from("floors").insert({ code, label, sort_order: sortOrder });

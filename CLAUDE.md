@@ -20,6 +20,7 @@ src/App.jsx                        ← the entire UI (~5,200 lines): pages, moda
 src/lib/api.js                     ← every Supabase query/mutation the UI calls (~950 lines)
 src/lib/dates.js                   ← "today", day counts, ending-soon/overdue rule - shared by UI, api, backup
 src/lib/backup.js                  ← Dashboard "Full backup" Excel export (exceljs, lazy-loaded)
+src/lib/floorPlans.js              ← Map page floor plans (LG, L1, L2a, L3), redrawn as SVG geometry
 src/lib/*.test.js                  ← Vitest unit tests (dates, lab-usage maths, backup columns)
 src/lib/supabaseClient.js          ← creates the Supabase client from VITE_ env vars
 src/lib/useSession.js              ← auth session + profile (role) hook
@@ -116,6 +117,12 @@ Everything lives in one file, organized top-to-bottom as:
   label set on the add/edit CER form. It drives the tile's discipline pill(s), the timeline row icons
   and the inventory discipline filter - not the requisitions booked on it - and doesn't restrict
   which requisitions it can take.
+- **Map page**: `floors.map_plan` links a floor to a plan in `src/lib/floorPlans.js`, and
+  `rooms.map_area` links a room in the managed rooms list to a room code on that plan; a unit shows
+  in the plan room its (floor, room) is linked to. Dragging a unit (or "Move", then tapping a room)
+  calls the `move_unit` RPC, which updates `units.floor`/`room` and logs it in Recent activity.
+  Dropping on a plan room with no linked room creates one; dropping a unit from an unlinked room
+  asks whether that whole room is there (links it) or just the unit moved.
 - **Requisition lifecycle**: `pending` → `approved`/`declined` → (`approved` only) `completed`.
   Approving assigns a unit and creates a booking; completing frees the unit again. Each
   requisition gets a human-readable `code` (`R26-0001` etc.) assigned by a DB trigger on insert.
