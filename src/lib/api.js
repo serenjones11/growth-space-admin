@@ -811,11 +811,11 @@ export async function moveUnit(unitId, floor, room, x = null, y = null) {
   if (error) throw error;
 }
 
-/* Renames a room on a floor plan; a blank name goes back to the plan's own. */
+/* Renames a room on a floor plan. "" = no word name (the map shows just its
+   code); null = back to the plan's own name. */
 export async function setMapRoomName(plan, code, name) {
-  const trimmed = (name || "").trim();
-  const { error } = trimmed
-    ? await supabase.from("map_room_names").upsert({ plan, code, name: trimmed, updated_at: new Date().toISOString() })
+  const { error } = name != null
+    ? await supabase.from("map_room_names").upsert({ plan, code, name: name.trim(), updated_at: new Date().toISOString() })
     : await supabase.from("map_room_names").delete().eq("plan", plan).eq("code", code);
   if (error) throw error;
 }

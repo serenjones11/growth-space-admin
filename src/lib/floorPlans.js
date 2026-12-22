@@ -155,9 +155,11 @@ export function defaultRoomName(planKey, room) {
 }
 
 /* "237 Ancil CERs", "Corridor by 227" - with `name` in place of the plan's
-   own name when the room's been renamed on the map. */
+   own name when the room's been renamed on the map. An empty name (renamed
+   to nothing) leaves just the code: "237". */
 export function areaTitle(room, name) {
-  const n = name || room.name;
+  const n = (name ?? room.name).trim();
+  if (!n) return room.code;
   return /^\d/.test(room.code) ? `${room.code} ${n}` : n;
 }
 

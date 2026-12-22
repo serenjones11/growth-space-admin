@@ -5936,7 +5936,9 @@ function MapPage({ units, rooms, mapNames = {}, onSelectUnit, onAction }) {
   const planKey = planFloors.find((f) => f.code === floor)?.mapPlan;
   const plan = planKey ? PLANS[planKey] : null;
   const planOfFloor = (code) => planFloors.find((f) => f.code === code)?.mapPlan;
-  const nameIn = (pk, r) => mapNames[`${pk}:${r.code}`] || r.name;
+  // A room's name on the map: renamed (possibly to "" - no word name) or the plan's.
+  const nameIn = (pk, r) => mapNames[`${pk}:${r.code}`] ?? r.name;
+  const renamed = (pk, r) => mapNames[`${pk}:${r.code}`] != null;
   const titleIn = (pk, r) => areaTitle(r, mapNames[`${pk}:${r.code}`]);
   const roomsHere = rooms.filter((r) => r.floor === floor);
   // The plan room a unit is in (on its own floor's plan), or null.
@@ -6205,13 +6207,13 @@ function MapPage({ units, rooms, mapNames = {}, onSelectUnit, onAction }) {
     const faint = { fontSize: fs, fontWeight: 500, fill: "var(--ink-faint)", pointerEvents: "none" };
     const name0 = nameIn(planKey, r);
     if (r.k === "office" || (r.k === "core" && r.w < 60)) {
-      if (r.w >= 34 && r.h >= 30) out.push(<text key="l" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={faint}>{r.k === "office" && !mapNames[`${planKey}:${r.code}`] ? r.code : name0}</text>);
+      if (r.w >= 34 && r.h >= 30) out.push(<text key="l" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={faint}>{r.k === "office" && !renamed(planKey, r) ? r.code : name0 || r.code}</text>);
       return out;
     }
     const maxChars = Math.max(3, Math.floor((r.w - 8) / (5.4 * textScale)));
     const name = name0.length > maxChars ? name0.slice(0, maxChars - 1) + "…" : name0;
     if (r.k === "core" || r.k === "other" || r.k === "corridor") {
-      out.push(<text key="l" x={r.x + r.w / 2} y={r.k === "corridor" ? r.y + 15 : r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={faint}>{r.w >= 34 || r.h >= 50 || r.k === "corridor" ? name : ""}</text>);
+      out.push(<text key="l" x={r.x + r.w / 2} y={r.k === "corridor" ? r.y + 15 : r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={faint}>{r.w >= 34 || r.h >= 50 || r.k === "corridor" ? name || r.code : ""}</text>);
       return out;
     }
     const strong = { fontSize: fs, fontWeight: 700, fill: "var(--ink)", pointerEvents: "none" };
@@ -6283,8 +6285,8 @@ function MapPage({ units, rooms, mapNames = {}, onSelectUnit, onAction }) {
 
   const saveRename = async () => {
     const name = (renaming || "").trim();
-    const was = mapNames[`${planKey}:${selArea.code}`] || null;
-    const next = !name || name === selArea.name ? null : name;
+    const was = mapNames[`${planKey}:${selArea.code}`] ?? null;
+    const next = name === selArea.name ? null : name; // blank is allowed: just the code
     if (next === was) { setRenaming(null); return; }
     const ok = await run({ kind: "rename", plan: planKey, code: selArea.code, name: next, was, title: areaTitle(selArea, next) });
     if (ok) setRenaming(null);
@@ -6414,12 +6416,12 @@ function MapPage({ units, rooms, mapNames = {}, onSelectUnit, onAction }) {
               {renaming != null ? (
                 <form onSubmit={(e) => { e.preventDefault(); saveRename(); }} className="mb-2">
                   <label className="block text-[12px] font-semibold mb-1" style={{ color: "var(--ink-soft)" }}>Name on the map{/^\d/.test(selArea.code) ? ` (${selArea.code} stays)` : ""}</label>
-                  <input autoFocus value={renaming} onChange={(e) => setRenaming(e.target.value)} placeholder={selArea.name} className="gc-input" maxLength={60} />
+                  <input autoFocus value={renaming} onChange={(e) => setRenaming(e.target.value)} placeholder={/^\d/.test(selArea.code) ? `Blank: just "${selArea.code}"` : "Blank: just the code"} className="gc-input" maxLength={60} />
                   <div className="flex items-center gap-2 mt-2">
                     <button type="submit" disabled={busy} className="text-[13px] font-bold px-3 py-1.5 rounded-lg text-white disabled:opacity-50" style={{ background: "var(--btn-accent)" }}>Save</button>
                     <button type="button" onClick={() => setRenaming(null)} className="text-[13px] font-semibold px-2 py-1.5" style={{ color: "var(--ink-soft)" }}>Cancel</button>
-                    {mapNames[`${planKey}:${selArea.code}`] && (
-                      <button type="button" disabled={busy} onClick={() => setRenaming("")} className="ml-auto text-[12px] font-semibold" style={{ color: "var(--ink-soft)" }} title={`Back to "${selArea.name}" from the floor plan`}>Use plan name</button>
+                    {renamed(planKey, selArea) && (
+                      <button type="button" disabled={busy} onClick={async () => { if (await run({ kind: "rename", plan: planKey, code: selArea.code, name: null, was: nameIn(planKey, selArea), title: areaTitle(selArea) })) setRenaming(null); }} className="ml-auto text-[12px] font-semibold disabled:opacity-50" style={{ color: "var(--ink-soft)" }} title={`Back to "${selArea.name}" from the floor plan`}>Use plan name</button>
                     )}
                   </div>
                 </form>
@@ -6431,7 +6433,7 @@ function MapPage({ units, rooms, mapNames = {}, onSelectUnit, onAction }) {
               )}
               <div className="text-[12.5px] mb-2" style={{ color: "var(--ink-soft)" }}>
                 {FLOOR_LABEL[floor]} · {(byArea[selArea.code] || []).length} unit{(byArea[selArea.code] || []).length === 1 ? "" : "s"}
-                {mapNames[`${planKey}:${selArea.code}`] && renaming == null ? ` · plan name "${selArea.name}"` : ""}
+                {renamed(planKey, selArea) && renaming == null ? ` · plan name "${selArea.name}"` : ""}
               </div>
               {areaRooms(selArea.code).length > 0 ? (
                 <div className="flex flex-col gap-1 mb-2">
@@ -6777,7 +6779,7 @@ export default function GrowthCabinetApp() {
     if (a.kind === "rename") {
       await api.setMapRoomName(a.plan, a.code, a.name);
       await reload();
-      toast(a.name ? `Renamed to ${a.title} on the map` : `Back to ${a.title} on the map`, {
+      toast(a.name == null ? `Back to ${a.title} on the map` : `Renamed to ${a.title} on the map`, {
         action: { label: "Undo", onClick: withErrorAlert(async () => { await api.setMapRoomName(a.plan, a.code, a.was); await reload(); }) },
       });
       return true;

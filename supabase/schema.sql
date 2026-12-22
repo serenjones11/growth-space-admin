@@ -1868,11 +1868,12 @@ alter table units add column if not exists map_y real;
 
 -- map_room_names: a name shown on the map in place of the plan's own for a
 -- room (e.g. 237 "Ancil CERs" -> "Invertebrate ecology"). The room's code
--- stays. No row = the plan's name.
+-- stays. No row = the plan's name; an empty name = just the code ("237").
+-- (migration 20261223120000 dropped the original non-empty check)
 create table if not exists map_room_names (
   plan        text not null check (plan in ('LG', 'L1', 'L2A', 'L3')),
   code        text not null,
-  name        text not null check (length(btrim(name)) > 0),
+  name        text not null,  -- '' = no word name: the map shows just the code
   updated_at  timestamptz not null default now(),
   primary key (plan, code)
 );

@@ -108,4 +108,8 @@ describe("areaTitle", () => {
     expect(areaTitle(PLANS.L2A.byCode["237"], "Invertebrate ecology")).toBe("237 Invertebrate ecology");
     expect(areaTitle(PLANS.L2A.byCode["237"])).toBe("237 Ancil CERs");
   });
+  it("shows just the code when the name is left blank", () => {
+    expect(areaTitle(PLANS.L2A.byCode["237"], "")).toBe("237");
+    expect(areaTitle(PLANS.L2A.byCode["C227"], "")).toBe("C227");
+  });
 });
