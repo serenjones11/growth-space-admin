@@ -250,6 +250,9 @@ function mapUnitRow(u) {
     disciplines: u.disciplines || [],
     floor: u.floor,
     room: u.room,
+    // Spot on the floor plan (Map page), null = laid out automatically.
+    mapX: u.map_x ?? null,
+    mapY: u.map_y ?? null,
     manufacturer: u.manufacturer,
     model: u.model,
     serialNumber: u.serial_number,
@@ -417,7 +420,7 @@ export async function fetchAdminData() {
   // labGroupCache that this call populates.
   const labGroups = await fetchLabGroups();
 
-  const [unitsRes, bookingsRes, serviceRes, reqRes, catsRes, docsRes, labUsageHistory, activityLogRes, roomsRes, manufacturersRes, lightCycles, floors] = await Promise.all([
+  const [unitsRes, bookingsRes, serviceRes, reqRes, catsRes, docsRes, labUsageHistory, activityLogRes, roomsRes, manufacturersRes, lightCycles, floors, mapNamesRes] = await Promise.all([
     supabase.from("units").select("*"),
     // "pending" too: an approved requisition that's been amended keeps its
     // booking (and its unit stays occupied) while the amendment is reviewed.
@@ -433,6 +436,7 @@ export async function fetchAdminData() {
     supabase.from("manufacturers").select("*").order("name"),
     listLightCycleOptions(),
     listFloors(),
+    supabase.from("map_room_names").select("plan, code, name"),
   ]);
   for (const res of [unitsRes, bookingsRes, serviceRes, reqRes, docsRes, activityLogRes, roomsRes, manufacturersRes]) {
     if (res.error) throw res.error;
@@ -531,7 +535,12 @@ export async function fetchAdminData() {
   const rooms = roomsRes.data.map((r) => ({ id: r.id, floor: r.floor, type: r.type, name: r.name, mapArea: r.map_area || null }));
   const manufacturers = manufacturersRes.data.map((m) => ({ id: m.id, name: m.name }));
 
-  return { units: unitsWithFiles, requests, categories, categoryColors, categoryIdByName, labUsageHistory, labGroups, activityLog, rooms, manufacturers, lightCycles, floors };
+  // Map room names, keyed "plan:code". Not fatal if missing - the map then
+  // shows the plans' own names.
+  if (mapNamesRes.error) console.error(mapNamesRes.error);
+  const mapRoomNames = Object.fromEntries((mapNamesRes.data || []).map((r) => [`${r.plan}:${r.code}`, r.name]));
+
+  return { units: unitsWithFiles, requests, categories, categoryColors, categoryIdByName, labUsageHistory, labGroups, activityLog, rooms, manufacturers, lightCycles, floors, mapRoomNames };
 }
 
 /* ---------------------------------------------------------------------- */
@@ -794,10 +803,20 @@ export async function setRoomMapArea(id, mapArea) {
   if (error) throw error;
 }
 
-/* Moves a unit to another floor/room (the Map page). The move_unit RPC also
-   logs it in Recent activity. */
-export async function moveUnit(unitId, floor, room) {
-  const { error } = await supabase.rpc("move_unit", { p_unit_id: unitId, p_floor: floor, p_room: room });
+/* Moves a unit to another floor/room and/or spot on the floor plan (the Map
+   page; x/y null = laid out automatically). The move_unit RPC also logs a
+   move to another room in Recent activity. */
+export async function moveUnit(unitId, floor, room, x = null, y = null) {
+  const { error } = await supabase.rpc("move_unit", { p_unit_id: unitId, p_floor: floor, p_room: room, p_x: x, p_y: y });
+  if (error) throw error;
+}
+
+/* Renames a room on a floor plan; a blank name goes back to the plan's own. */
+export async function setMapRoomName(plan, code, name) {
+  const trimmed = (name || "").trim();
+  const { error } = trimmed
+    ? await supabase.from("map_room_names").upsert({ plan, code, name: trimmed, updated_at: new Date().toISOString() })
+    : await supabase.from("map_room_names").delete().eq("plan", plan).eq("code", code);
   if (error) throw error;
 }
 

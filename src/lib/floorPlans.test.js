@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PLANS, PLAN_KEYS, chipLayout, chipWidth, defaultRoomName, isDroppable, roomAt } from "./floorPlans";
+import { PLANS, PLAN_KEYS, areaTitle, chipLayout, chipWidth, clampToRoom, defaultRoomName, isDroppable, roomAt, spotInRoom, unitGrid, viewAround, zoomView } from "./floorPlans";
 
 describe("floor plans", () => {
   it("has the four plans the floors.map_plan check allows", () => {
@@ -57,5 +57,55 @@ describe("defaultRoomName", () => {
     expect(defaultRoomName("LG", PLANS.LG.byCode["44"])).toBe("Room LG.44");
     expect(defaultRoomName("L1", PLANS.L1.byCode["132"])).toBe("Room 132");
     expect(defaultRoomName("L2A", PLANS.L2A.byCode["C227"])).toBe("Corridor by 227");
+  });
+});
+
+describe("unit spots", () => {
+  const room = PLANS.L2A.byCode["237"];
+  it("keeps a dropped spot inside the room", () => {
+    const p = clampToRoom(room, room.x - 50, room.y + room.h + 50);
+    expect(spotInRoom(room, p.x - 5, p.y - 5)).toBe(true);
+    expect(spotInRoom(room, p.x + 5, p.y + 5)).toBe(true);
+  });
+  it("ignores a spot outside the room", () => {
+    expect(spotInRoom(room, room.x - 1, room.y + 5)).toBe(false);
+    expect(spotInRoom(room, null, null)).toBe(false);
+  });
+  it("grids 25 units into LG.01 at full size", () => {
+    const g = unitGrid(PLANS.LG.byCode["01"], 25);
+    expect(g.size).toBe(10);
+    expect(g.centres).toHaveLength(25);
+  });
+  it("uses smaller squares rather than giving up", () => {
+    expect(unitGrid(PLANS.L1.byCode["132"], 20).size).toBeLessThan(10);
+  });
+});
+
+describe("zoom", () => {
+  const vb = PLANS.LG.vb;
+  it("zooms about a point and back out to the whole plan", () => {
+    const px = vb[0] + 300, py = vb[1] + 200;
+    const v = zoomView(vb, null, 2, px, py);
+    expect(v.w).toBeCloseTo(vb[2] / 2);
+    expect((px - v.x) / v.w).toBeCloseTo((px - vb[0]) / vb[2]);
+    expect(zoomView(vb, v, 0.5, px, py)).toBeNull();
+  });
+  it("stays inside the plan", () => {
+    const v = zoomView(vb, null, 4, vb[0], vb[1]);
+    expect(v.x).toBe(vb[0]);
+    expect(v.y).toBe(vb[1]);
+  });
+  it("fits a box", () => {
+    const r = PLANS.LG.byCode["01"];
+    const v = viewAround(vb, r);
+    expect(v.x).toBeLessThanOrEqual(r.x);
+    expect(v.x + v.w).toBeGreaterThanOrEqual(r.x + r.w);
+  });
+});
+
+describe("areaTitle", () => {
+  it("uses a new name but keeps the code", () => {
+    expect(areaTitle(PLANS.L2A.byCode["237"], "Invertebrate ecology")).toBe("237 Invertebrate ecology");
+    expect(areaTitle(PLANS.L2A.byCode["237"])).toBe("237 Ancil CERs");
   });
 });

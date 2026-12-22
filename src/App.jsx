@@ -57,7 +57,7 @@ import { supabase } from "./lib/supabaseClient";
 import { useSession } from "./lib/useSession";
 import * as api from "./lib/api";
 import { downloadFullBackup } from "./lib/backup";
-import { PLANS, CHIP_H, areaTitle, chipLayout, chipWidth, defaultRoomName, isDroppable, roomAt } from "./lib/floorPlans";
+import { PLANS, CHIP_H, MAX_ZOOM, UNIT_SIZE, areaTitle, clampToRoom, clampView, defaultRoomName, isDroppable, roomAt, spotInRoom, unitGrid, viewAround, zoomView } from "./lib/floorPlans";
 import { downloadUsagePdf, summariseUsage } from "./lib/usageReport";
 import { addDays, bookingDateState, daysUntil as daysFrom, earliestFreeStart, fmtGB, localISODate, rangesOverlap, today } from "./lib/dates";
 
@@ -5910,27 +5910,38 @@ function roomRowOf(unit, rooms) {
   return same.find((r) => r.type === unit.type) || same[0] || null;
 }
 
-function MapPage({ units, rooms, onSelectUnit, onAction }) {
+function MapPage({ units, rooms, mapNames = {}, onSelectUnit, onAction }) {
   const planFloors = FLOOR_ROWS.filter((f) => PLANS[f.mapPlan]);
   const [floorPick, setFloorPick] = useState(() => { try { return localStorage.getItem("gs-map-floor"); } catch { return null; } });
   const floor = planFloors.some((f) => f.code === floorPick) ? floorPick : planFloors[0]?.code;
-  const chooseFloor = (code) => { setFloorPick(code); setChoice(null); setSel((s) => (s?.kind === "area" ? null : s)); try { localStorage.setItem("gs-map-floor", code); } catch { /* storage blocked */ } };
   const [sel, setSel] = useState(null); // { kind: "unit", id } | { kind: "area", code }
   const [moving, setMoving] = useState(null); // unit id, in tap-a-room mode
-  const [choice, setChoice] = useState(null); // { unitId, area, options: [{ label, detail, action }] }
+  const [choice, setChoice] = useState(null); // { question, options: [{ label, detail, action }] }
   const [drag, setDrag] = useState(null); // { id, x, y, over }
   const [busy, setBusy] = useState(false);
   const [hoverArea, setHoverArea] = useState(null); // room under the pointer in tap-a-room mode
+  const [hover, setHover] = useState(null); // { id, x, y } - unit under the mouse, for its name
+  const [view, setView] = useState(null); // zoomed-in part of the plan, null = all of it
+  const [renaming, setRenaming] = useState(null); // text while renaming the selected room
   const svgRef = useRef(null);
-  const scrollRef = useRef(null);
-  const suppressClick = useRef(false); // swallows the click that ends a drag
+  const suppressClick = useRef(false); // swallows the click that ends a drag or pan
+  const gesture = useRef({ pts: new Map(), start: null, panned: false });
+  const viewRef = useRef(null); // the view as last drawn, for gestures
+  const chooseFloor = (code) => {
+    setFloorPick(code); setChoice(null); setView(null); setRenaming(null);
+    setSel((s) => (s?.kind === "area" ? null : s));
+    try { localStorage.setItem("gs-map-floor", code); } catch { /* storage blocked */ }
+  };
 
   const planKey = planFloors.find((f) => f.code === floor)?.mapPlan;
   const plan = planKey ? PLANS[planKey] : null;
+  const planOfFloor = (code) => planFloors.find((f) => f.code === code)?.mapPlan;
+  const nameIn = (pk, r) => mapNames[`${pk}:${r.code}`] || r.name;
+  const titleIn = (pk, r) => areaTitle(r, mapNames[`${pk}:${r.code}`]);
   const roomsHere = rooms.filter((r) => r.floor === floor);
   // The plan room a unit is in (on its own floor's plan), or null.
   const areaOf = (u) => {
-    const p = PLANS[planFloors.find((f) => f.code === u.floor)?.mapPlan];
+    const p = PLANS[planOfFloor(u.floor)];
     const a = roomRowOf(u, rooms)?.mapArea;
     return p && a && p.byCode[a] ? a : null;
   };
@@ -5947,6 +5958,27 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
   const selArea = sel?.kind === "area" && plan?.byCode[sel.code] ? plan.byCode[sel.code] : null;
   const movingUnit = moving ? unitById(moving) : null;
 
+  // Where each unit on this floor is drawn: its saved spot if that's still
+  // inside its room, otherwise a grid inside the room.
+  const spots = {}; // id -> { x, y, size }
+  const badges = []; // rooms too full to draw: { code, n }
+  const compactRooms = new Set();
+  if (plan) {
+    for (const [code, list] of Object.entries(byArea)) {
+      const r = plan.byCode[code];
+      const free = [];
+      for (const u of list) {
+        if (spotInRoom(r, u.mapX, u.mapY)) spots[u.id] = { x: u.mapX, y: u.mapY, size: UNIT_SIZE };
+        else free.push(u);
+      }
+      if (!free.length) continue;
+      const g = unitGrid(r, free.length);
+      if (!g) { badges.push({ code, n: list.length }); list.forEach((u) => delete spots[u.id]); continue; }
+      if (g.compact) compactRooms.add(code);
+      free.forEach((u, i) => { spots[u.id] = { ...g.centres[i], size: g.size }; });
+    }
+  }
+
   const run = async (action) => {
     setChoice(null);
     setMoving(null);
@@ -5954,18 +5986,25 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
     const ok = await onAction(action);
     setBusy(false);
     if (ok && action.unitId) setSel({ kind: "unit", id: action.unitId });
+    return ok;
   };
 
-  /* Works out what dropping `unit` on plan room `areaCode` (this floor)
-     means, then does it or asks. */
-  const dropOn = (unit, areaCode) => {
+  /* Works out what dropping `unit` at plan point `pt` in plan room `areaCode`
+     (this floor) means, then does it or asks. */
+  const dropOn = (unit, areaCode, pt) => {
     const area = plan.byCode[areaCode];
     if (!isDroppable(area)) return;
-    if (unit.floor === floor && areaOf(unit) === areaCode) { setMoving(null); return; }
-    const title = areaTitle(area);
+    const spot = pt ? clampToRoom(area, pt.x, pt.y) : { x: null, y: null };
+    const from = { floor: unit.floor, room: unit.room, x: unit.mapX, y: unit.mapY };
+    if (unit.floor === floor && areaOf(unit) === areaCode) {
+      setMoving(null);
+      if (pt) run({ kind: "spot", unitId: unit.id, floor, room: unit.room, ...spot, from });
+      return;
+    }
+    const title = titleIn(planKey, area);
     const candidates = roomsHere.filter((r) => r.mapArea === areaCode && r.type === unit.type);
-    const moveTo = (room) => ({ kind: "move", unitId: unit.id, from: { floor: unit.floor, room: unit.room }, floor, room: room.name });
-    const newRoomName = defaultRoomName(planKey, area);
+    const moveTo = (room) => ({ kind: "move", unitId: unit.id, from, floor, room: room.name, ...spot });
+    const newRoomName = defaultRoomName(planKey, { ...area, name: nameIn(planKey, area) });
     const sameName = roomsHere.find((r) => r.type === unit.type && r.name.toLowerCase() === newRoomName.toLowerCase());
     const newRoomMove = sameName
       ? (sameName.mapArea && plan.byCode[sameName.mapArea] ? null : { ...moveTo(sameName), linkRoom: { id: sameName.id, area: areaCode, was: sameName.mapArea } })
@@ -5977,24 +6016,24 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
       const options = [{
         label: `${current.name} is ${title}`,
         detail: n > 1 ? `Puts ${current.name} on the map here, with all ${n} of its units` : `Puts ${current.name} on the map here`,
-        action: { kind: "link", unitId: unit.id, roomId: current.id, roomName: current.name, area: areaCode, areaTitle: title, was: current.mapArea || null },
+        action: { kind: "link", unitId: unit.id, roomId: current.id, roomName: current.name, area: areaCode, areaTitle: title, was: current.mapArea || null, floor, room: unit.room, ...spot, from },
       }];
       for (const r of candidates) options.push({ label: `Move ${unit.id} to ${r.name}`, detail: `It's moved from ${current.name}`, action: moveTo(r) });
       if (!candidates.length && newRoomMove) options.push({ label: `Move ${unit.id} to ${title}`, detail: `It's moved from ${current.name}${newRoomMove.createRoom ? ` (adds "${newRoomName}" to the rooms list)` : ""}`, action: newRoomMove });
-      setChoice({ unitId: unit.id, area: areaCode, question: `${current.name} isn't on the map yet. Is it ${title}, or has ${unit.id} moved there?`, options });
+      setChoice({ question: `${current.name} isn't on the map yet. Is it ${title}, or has ${unit.id} moved there?`, options });
       return;
     }
     if (candidates.length === 1) { run(moveTo(candidates[0])); return; }
     if (candidates.length > 1) {
-      setChoice({ unitId: unit.id, area: areaCode, question: `Which room in ${title}?`, options: candidates.map((r) => ({ label: r.name, detail: `${units.filter((u) => u.floor === floor && u.room === r.name).length} units there now`, action: moveTo(r) })) });
+      setChoice({ question: `Which room in ${title}?`, options: candidates.map((r) => ({ label: r.name, detail: `${units.filter((u) => u.floor === floor && u.room === r.name).length} units there now`, action: moveTo(r) })) });
       return;
     }
     if (newRoomMove) run(newRoomMove);
     else toast(`"${newRoomName}" is already on the map somewhere else - rename it in the rooms list first.`, { kind: "error" });
   };
 
-  // Plan point under a screen point (or null when off this map).
-  const areaAtPoint = (cx, cy) => {
+  // Plan point (and droppable room) under a screen point, or null off the map.
+  const pointAt = (cx, cy) => {
     const svg = svgRef.current;
     if (!svg || !plan) return null;
     const box = svg.getBoundingClientRect();
@@ -6002,12 +6041,16 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
     const pt = svg.createSVGPoint();
     pt.x = cx; pt.y = cy;
     const p = pt.matrixTransform(svg.getScreenCTM().inverse());
-    return roomAt(planKey, p.x, p.y)?.code || null;
+    return { x: p.x, y: p.y, code: roomAt(planKey, p.x, p.y)?.code || null };
+  };
+  const afterGesture = () => {
+    suppressClick.current = true;
+    setTimeout(() => { suppressClick.current = false; }, 0);
   };
 
-  // Drag: pointer events on anything with data-drag (map chips and list
-  // rows), mouse, pen and touch. On touch, list rows only drag from their
-  // grip so the list still scrolls.
+  // Drag a unit: pointer events on anything with data-drag (map squares and
+  // list rows), mouse, pen and touch. On touch, list rows only drag from
+  // their grip so the list still scrolls.
   const onPointerDown = (ev) => {
     const src = ev.target.closest("[data-drag]");
     if (!src || ev.button > 0 || busy) return;
@@ -6019,9 +6062,10 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
       if (!started) {
         if (Math.hypot(e.clientX - x0, e.clientY - y0) < 6) return;
         started = true;
+        setHover(null);
       }
       e.preventDefault();
-      setDrag({ id, x: e.clientX, y: e.clientY, over: areaAtPoint(e.clientX, e.clientY) });
+      setDrag({ id, x: e.clientX, y: e.clientY, over: pointAt(e.clientX, e.clientY)?.code || null });
     };
     const up = (e) => {
       window.removeEventListener("pointermove", move);
@@ -6029,41 +6073,113 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
       window.removeEventListener("pointercancel", up);
       if (!started) return; // a click - the element's own onClick handles it
       setDrag(null);
-      suppressClick.current = true;
-      setTimeout(() => { suppressClick.current = false; }, 0);
-      const code = e.type === "pointerup" ? areaAtPoint(e.clientX, e.clientY) : null;
+      afterGesture();
+      const p = e.type === "pointerup" ? pointAt(e.clientX, e.clientY) : null;
       const u = unitById(id);
-      if (code && u) dropOn(u, code);
+      if (p?.code && u) dropOn(u, p.code, p);
     };
     window.addEventListener("pointermove", move, { passive: false });
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", up);
   };
-  const clickUnit = (id) => {
+
+  // Zoom and pan. Buttons, Ctrl/⌘ + scroll (and trackpad pinch), two-finger
+  // pinch on touch screens; drag the background to pan once zoomed in.
+  const full = plan ? { x: plan.vb[0], y: plan.vb[1], w: plan.vb[2], h: plan.vb[3] } : null;
+  const cur = view || full;
+  viewRef.current = cur;
+  const zoom = plan ? plan.vb[2] / cur.w : 1;
+  const zoomBy = (factor) => setView((v) => { const c = v || full; return zoomView(plan.vb, v, factor, c.x + c.w / 2, c.y + c.h / 2); });
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg || !plan) return;
+    const onWheel = (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const p = pointAt(e.clientX, e.clientY);
+      if (!p) return;
+      setView((v) => zoomView(plan.vb, v, Math.exp(-e.deltaY * 0.003), p.x, p.y));
+    };
+    svg.addEventListener("wheel", onWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- pointAt only reads refs and the plan
+  }, [planKey]);
+  const onSvgPointerDown = (ev) => {
+    if (ev.target.closest("[data-drag]") || ev.button > 0) return;
+    const g = gesture.current;
+    const first = g.pts.size === 0;
+    g.pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    g.start = { view: viewRef.current, pts: new Map(g.pts), rect: svgRef.current.getBoundingClientRect() };
+    if (first) g.panned = false;
+    if (!first) return;
+    const move = (e) => {
+      if (!g.pts.has(e.pointerId)) return;
+      g.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const { view: sv, pts: sp, rect } = g.start;
+      const toPlanX = (cx, v) => v.x + ((cx - rect.left) / rect.width) * v.w;
+      const toPlanY = (cy, v) => v.y + ((cy - rect.top) / rect.height) * v.h;
+      if (g.pts.size >= 2 && sp.size >= 2) {
+        const [a0, b0] = [...sp.values()], [a1, b1] = [...g.pts.values()];
+        const d0 = Math.hypot(a0.x - b0.x, a0.y - b0.y) || 1, d1 = Math.hypot(a1.x - b1.x, a1.y - b1.y);
+        const m0 = { x: (a0.x + b0.x) / 2, y: (a0.y + b0.y) / 2 }, m1 = { x: (a1.x + b1.x) / 2, y: (a1.y + b1.y) / 2 };
+        const k = Math.min(MAX_ZOOM, Math.max(1, (plan.vb[2] / sv.w) * (d1 / d0)));
+        const w = plan.vb[2] / k, h = plan.vb[3] / k;
+        const px = toPlanX(m0.x, sv), py = toPlanY(m0.y, sv);
+        g.panned = true;
+        setView(clampView(plan.vb, { x: px - ((m1.x - rect.left) / rect.width) * w, y: py - ((m1.y - rect.top) / rect.height) * h, w, h }));
+        e.preventDefault();
+        return;
+      }
+      if (sv.w >= plan.vb[2] - 0.01) return; // not zoomed in: nothing to pan
+      const s0 = [...sp.values()][0];
+      const dx = e.clientX - s0.x, dy = e.clientY - s0.y;
+      if (!g.panned && Math.hypot(dx, dy) < 5) return;
+      g.panned = true;
+      e.preventDefault();
+      setView(clampView(plan.vb, { ...sv, x: sv.x - (dx / rect.width) * sv.w, y: sv.y - (dy / rect.height) * sv.h }));
+    };
+    const up = (e) => {
+      g.pts.delete(e.pointerId);
+      if (g.pts.size) { g.start = { ...g.start, view: viewRef.current, pts: new Map(g.pts) }; return; }
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      if (g.panned) afterGesture();
+    };
+    window.addEventListener("pointermove", move, { passive: false });
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+
+  const clickUnit = (id, ev) => {
     if (suppressClick.current) return;
-    if (moving) { const u = unitById(id); const a = u && areaOf(u); if (a) dropOn(movingUnit, a); return; }
-    setChoice(null);
+    if (moving) {
+      const u = unitById(id), a = u && areaOf(u);
+      if (a && u.floor === floor) dropOn(movingUnit, a, ev ? pointAt(ev.clientX, ev.clientY) : null);
+      return;
+    }
+    setChoice(null); setRenaming(null);
     setSel({ kind: "unit", id });
   };
-  const clickArea = (code) => {
+  const clickArea = (code, ev) => {
     if (suppressClick.current) return;
-    if (moving && movingUnit) { dropOn(movingUnit, code); return; }
-    setChoice(null);
+    if (moving && movingUnit) { dropOn(movingUnit, code, ev ? pointAt(ev.clientX, ev.clientY) : null); return; }
+    setChoice(null); setRenaming(null);
     setSel({ kind: "area", code });
   };
 
-  // When the map is wider than the screen (phones), open each floor scrolled
-  // to where its units are.
-  const unitsCentre = (() => {
+  // Small screens open each floor zoomed in on where its units are.
+  const unitsBox = (() => {
+    if (!plan) return null;
     const placed = Object.keys(byArea).map((c) => plan.byCode[c]);
     if (!placed.length) return null;
-    const xs = placed.flatMap((r) => [r.x, r.x + r.w]);
-    return ((Math.min(...xs) + Math.max(...xs)) / 2 - plan.vb[0]) / plan.vb[2];
+    const xs = placed.flatMap((r) => [r.x, r.x + r.w]), ys = placed.flatMap((r) => [r.y, r.y + r.h]);
+    return { x: Math.min(...xs) - 20, y: Math.min(...ys) - 20, w: Math.max(...xs) - Math.min(...xs) + 40, h: Math.max(...ys) - Math.min(...ys) + 40 };
   })();
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || unitsCentre == null || el.scrollWidth <= el.clientWidth) return;
-    el.scrollLeft = unitsCentre * el.scrollWidth - el.clientWidth / 2;
+    const svg = svgRef.current;
+    if (!svg || !unitsBox || svg.getBoundingClientRect().width >= 640) return;
+    setView(viewAround(plan.vb, unitsBox, 2.5));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the floor changes
   }, [floor]);
 
@@ -6079,68 +6195,73 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
   const highlight = drag?.over || null;
   const selAreaCode = selArea?.code || (selUnit && selUnit.floor === floor ? areaOf(selUnit) : null);
   const dragUnit = drag ? unitById(drag.id) : null;
+  const hoverUnit = hover && !drag ? unitById(hover.id) : null;
+  // Room labels and the units' IDs stay a readable size on screen as you zoom.
+  const textScale = Math.max(0.25, Math.pow(zoom, -0.75));
 
-  const layouts = {};
-  for (const [code, list] of Object.entries(byArea)) {
-    const w = chipWidth(list.map((u) => u.id));
-    layouts[code] = { w, ...chipLayout(plan.byCode[code], list.length, w) };
-  }
   const roomLabel = (r) => {
     const out = [];
-    const faint = { fontSize: 9.5, fontWeight: 500, fill: "var(--ink-faint)", pointerEvents: "none" };
+    const fs = 9.5 * textScale;
+    const faint = { fontSize: fs, fontWeight: 500, fill: "var(--ink-faint)", pointerEvents: "none" };
+    const name0 = nameIn(planKey, r);
     if (r.k === "office" || (r.k === "core" && r.w < 60)) {
-      if (r.w >= 34 && r.h >= 30) out.push(<text key="l" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3} textAnchor="middle" style={faint}>{r.k === "office" ? r.code : r.name}</text>);
+      if (r.w >= 34 && r.h >= 30) out.push(<text key="l" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={faint}>{r.k === "office" && !mapNames[`${planKey}:${r.code}`] ? r.code : name0}</text>);
       return out;
     }
-    const maxChars = Math.max(3, Math.floor((r.w - 8) / 5.4));
-    const name = r.name.length > maxChars ? r.name.slice(0, maxChars - 1) + "…" : r.name;
+    const maxChars = Math.max(3, Math.floor((r.w - 8) / (5.4 * textScale)));
+    const name = name0.length > maxChars ? name0.slice(0, maxChars - 1) + "…" : name0;
     if (r.k === "core" || r.k === "other" || r.k === "corridor") {
-      if (r.h >= 50 || r.k === "corridor") out.push(<text key="l" x={r.x + r.w / 2} y={r.k === "corridor" ? r.y + 15 : r.y + r.h / 2 + 3} textAnchor="middle" style={faint}>{name}</text>);
-      else if (r.w >= 34) out.push(<text key="l" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3} textAnchor="middle" style={faint}>{name}</text>);
+      out.push(<text key="l" x={r.x + r.w / 2} y={r.k === "corridor" ? r.y + 15 : r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={faint}>{r.w >= 34 || r.h >= 50 || r.k === "corridor" ? name : ""}</text>);
       return out;
     }
-    const strong = { fontSize: 9.5, fontWeight: 700, fill: "var(--ink)", pointerEvents: "none" };
+    const strong = { fontSize: fs, fontWeight: 700, fill: "var(--ink)", pointerEvents: "none" };
     if (r.h >= 50 && r.w >= 44) {
-      if (r.code !== "Chem") out.push(<text key="c" x={r.x + 5} y={r.y + 12} style={strong}>{r.code}</text>);
-      if (!layouts[r.code]?.compact) out.push(<text key="n" x={r.x + 5} y={r.y + 22} style={{ ...strong, fontWeight: 600, fill: "var(--ink-soft)" }}>{name}</text>);
+      if (r.code !== "Chem") out.push(<text key="c" x={r.x + 5 * textScale} y={r.y + 12 * textScale} style={strong}>{r.code}</text>);
+      if (!compactRooms.has(r.code)) out.push(<text key="n" x={r.x + 5 * textScale} y={r.y + 22 * textScale} style={{ ...strong, fontWeight: 600, fill: "var(--ink-soft)" }}>{name}</text>);
     } else if (r.w >= 28) {
-      out.push(<text key="c" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3} textAnchor="middle" style={strong}>{r.code}</text>);
+      out.push(<text key="c" x={r.x + r.w / 2} y={r.y + r.h / 2 + 3 * textScale} textAnchor="middle" style={strong}>{r.code}</text>);
     }
     return out;
   };
 
-  const chips = [];
-  for (const [code, list] of Object.entries(byArea)) {
-    const r = plan.byCode[code];
-    const { w, fits, positions } = layouts[code];
-    if (!fits) {
-      const label = `${list.length} units`;
-      const bw = Math.min(r.w - 6, label.length * 5.8 + 12);
-      const bx = r.x + (r.w - bw) / 2, by = r.h >= 50 ? r.y + 28 : r.y + (r.h - CHIP_H) / 2;
-      chips.push(
-        <g key={`n-${code}`} onClick={() => clickArea(code)} style={{ cursor: "pointer" }} data-area-badge={code}>
-          <rect x={bx} y={by} width={bw} height={CHIP_H + 2} rx={6} fill="var(--sidebar-active)" />
-          <text x={bx + bw / 2} y={by + 13} textAnchor="middle" style={{ fontSize: 10, fontWeight: 700, fill: "#fff", pointerEvents: "none" }}>{bw >= label.length * 5.8 ? label : list.length}</text>
-        </g>
-      );
-      continue;
-    }
-    list.forEach((u, i) => {
-      const p = positions[i], s = unitStrong(u);
-      const isSel = selUnit?.id === u.id, isDragging = drag?.id === u.id;
-      chips.push(
-        <g key={u.id} data-drag={u.id} data-unit={u.id} onClick={() => clickUnit(u.id)} style={{ cursor: busy ? "progress" : "grab", touchAction: "none", opacity: isDragging ? 0.3 : 1 }}>
-          <title>{`${u.id} · ${displayStatus(u).label}`}</title>
-          <rect x={p.x} y={p.y} width={w} height={CHIP_H} rx={5} fill={s.color} stroke={isSel ? "var(--ink)" : "rgba(0,0,0,0.18)"} strokeWidth={isSel ? 2 : 1} />
-          <text x={p.x + w / 2} y={p.y + 12} textAnchor="middle" style={{ fontSize: 9, fontWeight: 700, fill: s.ink, pointerEvents: "none" }}>{u.id}</text>
-        </g>
-      );
-    });
+  const marks = [];
+  for (const b of badges) {
+    const r = plan.byCode[b.code];
+    const label = `${b.n} units`;
+    const bw = Math.min(r.w - 6, label.length * 5.8 + 12);
+    const bx = r.x + (r.w - bw) / 2, by = r.y + (r.h - CHIP_H) / 2;
+    marks.push(
+      <g key={`n-${b.code}`} onClick={(e) => clickArea(b.code, e)} style={{ cursor: "pointer" }} data-area-badge={b.code}>
+        <rect x={bx} y={by} width={bw} height={CHIP_H + 2} rx={6} fill="var(--sidebar-active)" />
+        <text x={bx + bw / 2} y={by + 13} textAnchor="middle" style={{ fontSize: 10, fontWeight: 700, fill: "#fff", pointerEvents: "none" }}>{bw >= label.length * 5.8 ? label : b.n}</text>
+      </g>
+    );
+  }
+  const showIds = zoom >= 4; // names inside the squares once they're big enough
+  for (const u of unitsHere) {
+    const p = spots[u.id];
+    if (!p) continue;
+    const s = unitStrong(u), z = p.size;
+    const isSel = selUnit?.id === u.id, isDragging = drag?.id === u.id;
+    marks.push(
+      <g
+        key={u.id} data-drag={u.id} data-unit={u.id} onClick={(e) => clickUnit(u.id, e)}
+        onPointerMove={(e) => { if (e.pointerType === "mouse") setHover({ id: u.id, x: e.clientX, y: e.clientY }); }}
+        onPointerLeave={() => setHover(null)}
+        style={{ cursor: busy ? "progress" : "grab", touchAction: "none", opacity: isDragging ? 0.3 : 1 }}
+      >
+        {/* A bigger invisible target so small squares are easy to grab. */}
+        <rect x={p.x - z / 2 - 2} y={p.y - z / 2 - 2} width={z + 4} height={z + 4} fill="transparent" />
+        {isSel && <rect x={p.x - z / 2 - 3} y={p.y - z / 2 - 3} width={z + 6} height={z + 6} rx={3} fill="none" stroke="var(--ink)" strokeWidth={1.5} />}
+        <rect x={p.x - z / 2} y={p.y - z / 2} width={z} height={z} rx={2} fill={s.color} stroke="rgba(0,0,0,0.35)" strokeWidth={0.8} />
+        {showIds && <text x={p.x} y={p.y + z * 0.09} textAnchor="middle" dominantBaseline="middle" style={{ fontSize: Math.min(z * 0.32, (z * 1.6) / Math.max(4, u.id.length)), fontWeight: 700, fill: s.ink, pointerEvents: "none" }}>{u.id}</text>}
+      </g>
+    );
   }
 
   const areaRooms = (code) => roomsHere.filter((r) => r.mapArea === code);
   const groups = [
-    ...Object.keys(byArea).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((code) => ({ key: code, area: code, title: areaTitle(plan.byCode[code]), units: byArea[code] })),
+    ...Object.keys(byArea).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map((code) => ({ key: code, area: code, title: titleIn(planKey, plan.byCode[code]), units: byArea[code] })),
     ...Object.keys(unplaced).sort().map((name) => ({ key: `x-${name}`, area: null, title: name, units: unplaced[name] })),
   ];
 
@@ -6148,16 +6269,29 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
     const s = unitStrong(u);
     return (
       <button
-        key={u.id} type="button" data-drag={u.id} data-drag-grip="1" onClick={() => clickUnit(u.id)}
+        key={u.id} type="button" data-drag={u.id} data-drag-grip="1" onClick={(e) => clickUnit(u.id, moving ? null : e)}
         className="w-full flex items-center gap-2 text-left rounded-lg px-1.5 py-1.5"
         style={{ background: selUnit?.id === u.id ? "var(--surface-soft)" : "transparent", cursor: "grab", opacity: drag?.id === u.id ? 0.4 : 1 }}
       >
         <span data-grip className="flex-shrink-0 p-0.5 -m-0.5" style={{ color: "var(--ink-faint)", touchAction: "none" }}><GripVertical size={14} /></span>
+        <span className="inline-block rounded-sm flex-shrink-0" style={{ width: 10, height: 10, background: s.color, border: "1px solid rgba(0,0,0,0.3)" }} />
         <span className="text-[13px] font-bold truncate min-w-0 flex-1">{u.id}</span>
         <span className="text-[11px] font-bold rounded-full px-2 py-0.5 whitespace-nowrap flex-shrink-0" style={{ background: s.color, color: s.ink }}>{displayStatus(u).label}</span>
       </button>
     );
   };
+
+  const saveRename = async () => {
+    const name = (renaming || "").trim();
+    const was = mapNames[`${planKey}:${selArea.code}`] || null;
+    const next = !name || name === selArea.name ? null : name;
+    if (next === was) { setRenaming(null); return; }
+    const ok = await run({ kind: "rename", plan: planKey, code: selArea.code, name: next, was, title: areaTitle(selArea, next) });
+    if (ok) setRenaming(null);
+  };
+
+  const zoomBtn = "w-8 h-8 flex items-center justify-center rounded-lg text-[16px] font-bold disabled:opacity-40";
+  const selUnitPlan = selUnit ? planOfFloor(selUnit.floor) : null;
 
   return (
     <div onPointerDown={onPointerDown}>
@@ -6183,14 +6317,17 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
         <div className="gc-card p-3 min-w-0">
           {movingUnit && (
             <div className="flex items-center justify-between gap-3 rounded-xl px-3 py-2 mb-2 text-[13px]" style={{ background: "var(--sidebar-bg)", color: "#fff" }}>
-              <span>Tap the room to move <b>{movingUnit.id}</b> to{planFloors.length > 1 ? " - change floor first if it's going upstairs or down" : ""}.</span>
+              <span>Tap the spot to move <b>{movingUnit.id}</b> to{planFloors.length > 1 ? " - change floor first if it's going upstairs or down" : ""}.</span>
               <button type="button" onClick={() => setMoving(null)} className="font-bold flex-shrink-0" style={{ color: "var(--chip-temp)" }}>Cancel</button>
             </div>
           )}
-          {/* Phones: the map keeps a readable size and scrolls sideways. */}
-          <div ref={scrollRef} data-no-swipe className="rounded-xl overflow-x-auto gc-scroll" style={{ background: MAP_FILL.slab }}>
-            <svg ref={svgRef} viewBox={plan.vb.join(" ")} className="block w-full min-w-[680px] md:min-w-0 h-auto select-none" role="img" aria-label={`${FLOOR_LABEL[floor]} floor map`} style={{ fontFamily: "Inter, sans-serif" }}>
-              {plan.slabs.map((pts, i) => <polygon key={i} points={pts.map((q) => q.join(",")).join(" ")} fill={MAP_FILL.slab} stroke={MAP_FILL.wall} strokeWidth={3} strokeLinejoin="round" />)}
+          <div data-no-swipe className="relative rounded-xl overflow-hidden" style={{ background: MAP_FILL.slab }}>
+            <svg
+              ref={svgRef} viewBox={`${cur.x} ${cur.y} ${cur.w} ${cur.h}`} className="block w-full h-auto select-none"
+              role="img" aria-label={`${FLOOR_LABEL[floor]} floor map`} onPointerDown={onSvgPointerDown}
+              style={{ fontFamily: "Inter, sans-serif", touchAction: view ? "none" : "pan-y", cursor: view && !moving ? "grab" : undefined, aspectRatio: `${plan.vb[2]} / ${plan.vb[3]}` }}
+            >
+              {plan.slabs.map((pts, i) => <polygon key={i} points={pts.map((q) => q.join(",")).join(" ")} fill={MAP_FILL.slab} stroke={MAP_FILL.wall} strokeWidth={3} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />)}
               {plan.rooms.map((r) => {
                 const drop = isDroppable(r);
                 const hot = drop && (highlight === r.code || (moving && hoverArea === r.code));
@@ -6201,9 +6338,9 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
                   <g key={r.code}>
                     <rect
                       x={r.x} y={r.y} width={r.w} height={r.h} rx={3} data-room={r.code}
-                      fill={fill} stroke={stroke} strokeWidth={hot || picked ? 2.5 : r.k === "cer" ? 1.6 : 1.2}
+                      fill={fill} stroke={stroke} strokeWidth={hot || picked ? 2.5 : r.k === "cer" ? 1.6 : 1.2} vectorEffect="non-scaling-stroke"
                       strokeDasharray={r.k === "corridor" && !hot && !picked ? "4 3" : undefined}
-                      onClick={drop ? () => clickArea(r.code) : undefined}
+                      onClick={drop ? (e) => clickArea(r.code, e) : undefined}
                       onPointerEnter={moving && drop ? () => setHoverArea(r.code) : undefined}
                       onPointerLeave={moving && drop ? () => setHoverArea(null) : undefined}
                       style={{ cursor: drop ? "pointer" : "default" }}
@@ -6213,17 +6350,22 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
                 );
               })}
               {plan.streets.map(([t, x, y, rot]) => (
-                <text key={t} x={x} y={y} textAnchor="middle" transform={rot ? `rotate(-${rot} ${x} ${y})` : undefined} style={{ fontSize: 11, fontWeight: 600, fill: "var(--ink-faint)", letterSpacing: "0.04em" }}>{t}</text>
+                <text key={t} x={x} y={y} textAnchor="middle" transform={rot ? `rotate(-${rot} ${x} ${y})` : undefined} style={{ fontSize: 11 * textScale, fontWeight: 600, fill: "var(--ink-faint)", letterSpacing: "0.04em" }}>{t}</text>
               ))}
-              {chips}
+              {marks}
             </svg>
+            <div className="absolute top-2 right-2 flex flex-col gap-1 rounded-xl p-1 shadow-sm" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
+              <button type="button" onClick={() => zoomBy(1.6)} disabled={zoom >= MAX_ZOOM - 0.01} className={zoomBtn} aria-label="Zoom in" title="Zoom in">+</button>
+              <button type="button" onClick={() => zoomBy(1 / 1.6)} disabled={!view} className={zoomBtn} aria-label="Zoom out" title="Zoom out">−</button>
+              <button type="button" onClick={() => setView(null)} disabled={!view} className={zoomBtn} aria-label="Show the whole floor" title="Show the whole floor"><Maximize2 size={14} /></button>
+            </div>
           </div>
           <div className="flex flex-wrap gap-x-4 gap-y-1.5 mt-3 px-1 text-[12px]" style={{ color: "var(--ink-soft)" }}>
             {["current", "warning", "overdue", "upcoming", "free", "service"].map((k) => (
-              <span key={k} className="inline-flex items-center gap-1.5"><i className="inline-block rounded" style={{ width: 10, height: 10, background: STATUS_STRONG[k].color, border: "1px solid rgba(0,0,0,0.12)" }} />{k === "current" ? "Occupied" : STATUS_STRONG[k].label}</span>
+              <span key={k} className="inline-flex items-center gap-1.5"><i className="inline-block rounded-sm" style={{ width: 10, height: 10, background: STATUS_STRONG[k].color, border: "1px solid rgba(0,0,0,0.3)" }} />{k === "current" ? "Occupied" : STATUS_STRONG[k].label}</span>
             ))}
             <span className="inline-flex items-center gap-1.5"><i className="inline-block rounded" style={{ width: 10, height: 10, background: MAP_FILL.cer, border: `1px solid ${MAP_FILL.cerLine}` }} />CER room</span>
-            <span className="ml-auto hidden sm:inline" style={{ color: "var(--ink-faint)" }}>Drag a unit to another room to move it</span>
+            <span className="ml-auto hidden sm:inline" style={{ color: "var(--ink-faint)" }}>Drag a unit to move it · Ctrl/⌘ + scroll to zoom</span>
           </div>
         </div>
 
@@ -6254,7 +6396,7 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
               </div>
               <dl className="text-[13px] mt-3">
                 {[["Type", unitTypeLabel(selUnit)], ["Floor", FLOOR_LABEL[selUnit.floor] || selUnit.floor], ["Room", selUnit.room || "-"],
-                  ["On the map", areaOf(selUnit) ? areaTitle(PLANS[planFloors.find((f) => f.code === selUnit.floor).mapPlan].byCode[areaOf(selUnit)]) : PLANS[planFloors.find((f) => f.code === selUnit.floor)?.mapPlan] ? "Not on the map yet" : "No map for this floor"]].map(([k, v]) => (
+                  ["On the map", areaOf(selUnit) ? titleIn(selUnitPlan, PLANS[selUnitPlan].byCode[areaOf(selUnit)]) : selUnitPlan ? "Not on the map yet" : "No map for this floor"]].map(([k, v]) => (
                   <div key={k} className="flex justify-between gap-3 py-1.5" style={{ borderTop: "1px solid var(--border)" }}>
                     <dt style={{ color: "var(--ink-faint)" }}>{k}</dt><dd className="font-semibold text-right min-w-0 break-words">{v}</dd>
                   </div>
@@ -6269,8 +6411,28 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
             </div>
           ) : selArea ? (
             <div className="gc-card p-4">
-              <div className="gc-display text-lg font-extrabold leading-tight">{areaTitle(selArea)}</div>
-              <div className="text-[12.5px] mb-2" style={{ color: "var(--ink-soft)" }}>{FLOOR_LABEL[floor]} · {(byArea[selArea.code] || []).length} unit{(byArea[selArea.code] || []).length === 1 ? "" : "s"}</div>
+              {renaming != null ? (
+                <form onSubmit={(e) => { e.preventDefault(); saveRename(); }} className="mb-2">
+                  <label className="block text-[12px] font-semibold mb-1" style={{ color: "var(--ink-soft)" }}>Name on the map{/^\d/.test(selArea.code) ? ` (${selArea.code} stays)` : ""}</label>
+                  <input autoFocus value={renaming} onChange={(e) => setRenaming(e.target.value)} placeholder={selArea.name} className="gc-input" maxLength={60} />
+                  <div className="flex items-center gap-2 mt-2">
+                    <button type="submit" disabled={busy} className="text-[13px] font-bold px-3 py-1.5 rounded-lg text-white disabled:opacity-50" style={{ background: "var(--btn-accent)" }}>Save</button>
+                    <button type="button" onClick={() => setRenaming(null)} className="text-[13px] font-semibold px-2 py-1.5" style={{ color: "var(--ink-soft)" }}>Cancel</button>
+                    {mapNames[`${planKey}:${selArea.code}`] && (
+                      <button type="button" disabled={busy} onClick={() => setRenaming("")} className="ml-auto text-[12px] font-semibold" style={{ color: "var(--ink-soft)" }} title={`Back to "${selArea.name}" from the floor plan`}>Use plan name</button>
+                    )}
+                  </div>
+                </form>
+              ) : (
+                <div className="flex items-start justify-between gap-2">
+                  <div className="gc-display text-lg font-extrabold leading-tight min-w-0 break-words">{titleIn(planKey, selArea)}</div>
+                  <button type="button" onClick={() => setRenaming(nameIn(planKey, selArea))} className="flex-shrink-0 p-1.5 -m-1 rounded-lg" style={{ color: "var(--ink-soft)" }} aria-label="Rename this room on the map" title="Rename on the map"><Pencil size={14} /></button>
+                </div>
+              )}
+              <div className="text-[12.5px] mb-2" style={{ color: "var(--ink-soft)" }}>
+                {FLOOR_LABEL[floor]} · {(byArea[selArea.code] || []).length} unit{(byArea[selArea.code] || []).length === 1 ? "" : "s"}
+                {mapNames[`${planKey}:${selArea.code}`] && renaming == null ? ` · plan name "${selArea.name}"` : ""}
+              </div>
               {areaRooms(selArea.code).length > 0 ? (
                 <div className="flex flex-col gap-1 mb-2">
                   {areaRooms(selArea.code).map((r) => (
@@ -6287,7 +6449,7 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
             </div>
           ) : (
             <div className="gc-card p-4 text-[13px]" style={{ color: "var(--ink-soft)" }}>
-              Click a unit to see its details, or a room to see what's in it. Drag a unit to another room to move it.
+              Click a unit to see its details, or a room to see what's in it and rename it. Drag a unit to where it stands - in another room or the same one.
             </div>
           )}
 
@@ -6309,11 +6471,16 @@ function MapPage({ units, rooms, onSelectUnit, onAction }) {
         </div>
       </div>
 
+      {hoverUnit && (
+        <div className="fixed z-50 pointer-events-none text-[12px] font-semibold px-2 py-1 rounded-md shadow-md whitespace-nowrap" style={{ left: hover.x, top: hover.y, transform: "translate(-50%, calc(-100% - 12px))", background: "var(--sidebar-bg)", color: "#fff" }}>
+          <b>{hoverUnit.id}</b> · {displayStatus(hoverUnit).label}
+        </div>
+      )}
       {drag && dragUnit && (
         <>
-          <div className="fixed z-50 pointer-events-none text-[12px] font-bold px-2.5 py-1 rounded-md shadow-lg whitespace-nowrap" style={{ left: drag.x, top: drag.y, transform: "translate(-50%, -60%)", background: unitStrong(dragUnit).color, color: unitStrong(dragUnit).ink }}>{dragUnit.id}</div>
-          <div className="fixed z-50 pointer-events-none text-[11.5px] font-semibold px-2 py-0.5 rounded-md whitespace-nowrap" style={{ left: drag.x, top: drag.y, transform: "translate(-50%, 18px)", background: "var(--sidebar-bg)", color: "#fff" }}>
-            {drag.over ? `Move to ${areaTitle(plan.byCode[drag.over])}` : "Drop on a room on the map"}
+          <div className="fixed z-50 pointer-events-none rounded-sm shadow-lg" style={{ left: drag.x, top: drag.y, width: 14, height: 14, transform: "translate(-50%, -50%)", background: unitStrong(dragUnit).color, border: "1.5px solid rgba(0,0,0,0.45)" }} />
+          <div className="fixed z-50 pointer-events-none text-[11.5px] font-semibold px-2 py-0.5 rounded-md whitespace-nowrap" style={{ left: drag.x, top: drag.y, transform: "translate(-50%, 14px)", background: "var(--sidebar-bg)", color: "#fff" }}>
+            {dragUnit.id} · {drag.over ? (areaOf(dragUnit) === drag.over && dragUnit.floor === floor ? "move within the room" : `move to ${titleIn(planKey, plan.byCode[drag.over])}`) : "drop on a room on the map"}
           </div>
         </>
       )}
@@ -6589,11 +6756,11 @@ export default function GrowthCabinetApp() {
       let createdId = null;
       if (a.createRoom) createdId = await api.addRoom(a.createRoom.floor, a.createRoom.type, a.createRoom.name, a.createRoom.mapArea);
       if (a.linkRoom) await api.setRoomMapArea(a.linkRoom.id, a.linkRoom.area);
-      await api.moveUnit(a.unitId, a.floor, a.room);
+      await api.moveUnit(a.unitId, a.floor, a.room, a.x, a.y);
       await reload();
       toast(`${a.unitId} moved to ${FLOOR_LABEL[a.floor] || a.floor}, ${a.room}`, {
         action: { label: "Undo", onClick: withErrorAlert(async () => {
-          await api.moveUnit(a.unitId, a.from.floor, a.from.room);
+          await api.moveUnit(a.unitId, a.from.floor, a.from.room, a.from.x, a.from.y);
           if (createdId) await api.removeRoom(createdId);
           if (a.linkRoom) await api.setRoomMapArea(a.linkRoom.id, a.linkRoom.was || null);
           await reload();
@@ -6601,12 +6768,32 @@ export default function GrowthCabinetApp() {
       });
       return true;
     }
+    // A new spot in the same room: no message, Undo isn't needed - drag it back.
+    if (a.kind === "spot") {
+      await api.moveUnit(a.unitId, a.floor, a.room, a.x, a.y);
+      await reload();
+      return true;
+    }
+    if (a.kind === "rename") {
+      await api.setMapRoomName(a.plan, a.code, a.name);
+      await reload();
+      toast(a.name ? `Renamed to ${a.title} on the map` : `Back to ${a.title} on the map`, {
+        action: { label: "Undo", onClick: withErrorAlert(async () => { await api.setMapRoomName(a.plan, a.code, a.was); await reload(); }) },
+      });
+      return true;
+    }
     if (a.kind === "link" || a.kind === "unlink") {
       const to = a.kind === "link" ? a.area : null;
       await api.setRoomMapArea(a.roomId, to);
+      // The unit that was dropped goes where it was dropped.
+      if (a.kind === "link" && a.x != null) await api.moveUnit(a.unitId, a.floor, a.room, a.x, a.y);
       await reload();
       toast(a.kind === "link" ? `${a.roomName} is now on the map (${a.areaTitle})` : `${a.roomName} taken off the map`, {
-        action: { label: "Undo", onClick: withErrorAlert(async () => { await api.setRoomMapArea(a.roomId, a.was || null); await reload(); }) },
+        action: { label: "Undo", onClick: withErrorAlert(async () => {
+          await api.setRoomMapArea(a.roomId, a.was || null);
+          if (a.kind === "link" && a.x != null) await api.moveUnit(a.unitId, a.from.floor, a.from.room, a.from.x, a.from.y);
+          await reload();
+        }) },
       });
       return true;
     }
@@ -6933,7 +7120,7 @@ export default function GrowthCabinetApp() {
             <InventoryPage key={inventoryKey} units={units} onSelect={setSelected} onAddNew={() => setEditingUnit(null)} initialFilter={inventoryFilter} onFilterChange={setInventoryFilter} onUpdatePhoto={handleUpdatePhoto} />
           )}
           {page === "map" && (
-            <MapPage units={units} rooms={rooms} onSelectUnit={setSelected} onAction={handleMapAction} />
+            <MapPage units={units} rooms={rooms} mapNames={appData?.mapRoomNames} onSelectUnit={setSelected} onAction={handleMapAction} />
           )}
           {page === "requisitions" && (
             <RequisitionsPage

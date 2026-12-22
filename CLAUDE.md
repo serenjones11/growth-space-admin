@@ -120,7 +120,9 @@ Everything lives in one file, organized top-to-bottom as:
 - **Map page**: `floors.map_plan` links a floor to a plan in `src/lib/floorPlans.js`, and
   `rooms.map_area` links a room in the managed rooms list to a room code on that plan; a unit shows
   in the plan room its (floor, room) is linked to. Dragging a unit (or "Move", then tapping a room)
-  calls the `move_unit` RPC, which updates `units.floor`/`room` and logs it in Recent activity.
+  calls the `move_unit` RPC, which updates `units.floor`/`room` and the unit's spot on the plan
+  (`units.map_x`/`map_y`, null = laid out in a grid) and logs a move to another room in Recent
+  activity. Map room names can be overridden (`map_room_names`, keyed plan + room code).
   Dropping on a plan room with no linked room creates one; dropping a unit from an unlinked room
   asks whether that whole room is there (links it) or just the unit moved.
 - **Requisition lifecycle**: `pending` → `approved`/`declined` → (`approved` only) `completed`.
@@ -174,7 +176,7 @@ arbitrary addresses without custom SMTP); people change it on the Settings page.
 **Tables**: `lab_groups`, `profiles` (extends `auth.users`, `role` = `owner`/`admin`/`researcher`),
 `maintenance_categories`, `units`, `rooms`, `requisitions`, `bookings`, `service_log`,
 `documents`, `activity_log`, `species_options`, `light_cycle_options`, `requisition_code_counters`, `manufacturers`,
-`notification_preferences`, `backup_log` (when the Dashboard "Full backup" Excel export (GrowSpace-Backup-DD-MM-YYYY.xlsx) was last
+`notification_preferences`, `floors`, `map_room_names`, `backup_log` (when the Dashboard "Full backup" Excel export (GrowSpace-Backup-DD-MM-YYYY.xlsx) was last
 downloaded — `src/lib/backup.js` builds the workbook client-side with a lazily loaded `exceljs`,
 including a 12-month "Usage" sheet: occupancy per unit and booked unit-days per lab and research area).
 

@@ -133,13 +133,13 @@ const GAP = 3;
 export function chipWidth(ids) {
   return Math.max(30, Math.ceil(Math.max(0, ...ids.map((id) => String(id).length)) * 5.6 + 8));
 }
-export function chipLayout(room, n, w) {
+export function chipLayout(room, n, w, h = CHIP_H) {
   const cols = Math.max(0, Math.floor((room.w - 8 + GAP) / (w + GAP)));
   const tops = room.h >= 50 ? [26, 15] : [4];
   for (const top of tops) {
-    const rows = Math.max(0, Math.floor((room.h - top - 3 + GAP) / (CHIP_H + GAP)));
+    const rows = Math.max(0, Math.floor((room.h - top - 3 + GAP) / (h + GAP)));
     if (n <= cols * rows) {
-      const positions = Array.from({ length: n }, (_, i) => ({ x: room.x + 4 + (i % cols) * (w + GAP), y: room.y + top + Math.floor(i / cols) * (CHIP_H + GAP) }));
+      const positions = Array.from({ length: n }, (_, i) => ({ x: room.x + 4 + (i % cols) * (w + GAP), y: room.y + top + Math.floor(i / cols) * (h + GAP) }));
       return { fits: true, compact: top !== tops[0], positions };
     }
   }
@@ -154,7 +154,57 @@ export function defaultRoomName(planKey, room) {
   return `Room ${planKey === "LG" ? "LG." : ""}${room.code}`;
 }
 
-/* "237 Ancil CERs", "Corridor by 227" */
-export function areaTitle(room) {
-  return /^\d/.test(room.code) ? `${room.code} ${room.name}` : room.name;
+/* "237 Ancil CERs", "Corridor by 227" - with `name` in place of the plan's
+   own name when the room's been renamed on the map. */
+export function areaTitle(room, name) {
+  const n = name || room.name;
+  return /^\d/.test(room.code) ? `${room.code} ${n}` : n;
+}
+
+/* Units are drawn as squares UNIT_SIZE plan units across, centred on their
+   spot (units.map_x / map_y). */
+export const UNIT_SIZE = 10;
+const EDGE = 2;
+
+/* A spot for a unit's centre, kept inside `room`. */
+export function clampToRoom(room, x, y, size = UNIT_SIZE) {
+  const m = size / 2 + EDGE;
+  const cx = room.w <= 2 * m ? room.x + room.w / 2 : Math.min(room.x + room.w - m, Math.max(room.x + m, x));
+  const cy = room.h <= 2 * m ? room.y + room.h / 2 : Math.min(room.y + room.h - m, Math.max(room.y + m, y));
+  return { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 };
+}
+/* Whether a saved spot still lies inside `room` (it may not after the unit's
+   room was changed somewhere else). */
+export function spotInRoom(room, x, y) {
+  return x != null && y != null && x >= room.x && x <= room.x + room.w && y >= room.y && y <= room.y + room.h;
+}
+/* Centres for `n` units without a saved spot: a grid under the room's
+   label, smaller squares if needed. Null when even those don't fit. */
+export function unitGrid(room, n) {
+  for (const size of [UNIT_SIZE, 7, 5]) {
+    const { fits, compact, positions } = chipLayout(room, n, size, size);
+    if (fits) return { size, compact, centres: positions.map((p) => ({ x: p.x + size / 2, y: p.y + size / 2 })) };
+  }
+  return null;
+}
+
+/* Zoom: a view is { x, y, w, h } in plan units, or null for the whole plan.
+   zoomView scales by `factor` keeping plan point (px, py) where it is. */
+export const MAX_ZOOM = 8;
+export function clampView(vb, v) {
+  if (!v || v.w >= vb[2] - 0.01) return null;
+  return { w: v.w, h: v.h, x: Math.min(vb[0] + vb[2] - v.w, Math.max(vb[0], v.x)), y: Math.min(vb[1] + vb[3] - v.h, Math.max(vb[1], v.y)) };
+}
+export function zoomView(vb, view, factor, px, py) {
+  const v = view || { x: vb[0], y: vb[1], w: vb[2], h: vb[3] };
+  const k = Math.min(MAX_ZOOM, Math.max(1, (vb[2] / v.w) * factor));
+  const w = vb[2] / k, h = vb[3] / k;
+  return clampView(vb, { x: px - (px - v.x) * (w / v.w), y: py - (py - v.y) * (h / v.h), w, h });
+}
+/* A view fitting a box (plan units), at most `maxZoom`, same shape as the plan. */
+export function viewAround(vb, box, maxZoom = 3) {
+  const k = Math.min(maxZoom, vb[2] / box.w, vb[3] / box.h);
+  if (k <= 1.05) return null;
+  const w = vb[2] / k, h = vb[3] / k;
+  return clampView(vb, { x: box.x + box.w / 2 - w / 2, y: box.y + box.h / 2 - h / 2, w, h });
 }
